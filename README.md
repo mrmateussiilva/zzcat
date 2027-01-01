@@ -37,12 +37,21 @@ Sem arquivo, ou com `-`, lê a entrada padrão.
 |---|---|
 | `-n`, `--number` | numera as linhas, mesmo em pipe |
 | `-p`, `--plain` | sem cabeçalho, números nem cores |
-| `-A`, `--show-all` | mostra tabs, fins de linha e bytes de controle, como `cat -A` |
+| `-b`, `--number-nonblank` | numera só as linhas não vazias |
+| `-s`, `--squeeze-blank` | junta linhas vazias seguidas em uma |
+| `-v`, `--show-nonprinting` | mostra bytes de controle como `^X` e `M-x` |
+| `-E`, `--show-ends` | marca o fim de cada linha com `$` |
+| `-T`, `--show-tabs` | mostra tabs como `^I` |
+| `-A`, `--show-all` | o mesmo que `-vET` |
+| `-e` / `-t` | o mesmo que `-vE` / `-vT` |
 | `-r`, `--lines A:B` | só as linhas de A até B (`A:`, `:B` ou `A`) |
 | `-l`, `--lang NOME` | força a linguagem do realce |
 | `-P`, `--no-pager` | não usa o `less` |
 | `--color auto\|always\|never` | quando usar cores |
 | `-h` / `-V` | ajuda / versão |
+
+As opções curtas e longas do GNU `cat` funcionam como nele. Com `-v`, `-E` ou
+`-T` (e `-A`, `-e`, `-t`), a saída é a do `cat`, sem cabeçalho nem cores.
 
 A variável `NO_COLOR` desliga as cores.
 

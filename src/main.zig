@@ -14,7 +14,13 @@ const usage =
     \\
     \\  -n, --number        numera as linhas, mesmo em pipe
     \\  -p, --plain         sem cabeçalho, números nem cores: igual ao cat
-    \\  -A, --show-all      mostra tabs, fins de linha e bytes de controle
+    \\  -b, --number-nonblank   numera só as linhas não vazias
+    \\  -s, --squeeze-blank     junta linhas vazias seguidas em uma
+    \\  -v, --show-nonprinting  mostra bytes de controle como ^X e M-x
+    \\  -E, --show-ends         marca o fim de cada linha com $
+    \\  -T, --show-tabs         mostra tabs como ^I
+    \\  -A, --show-all          o mesmo que -vET
+    \\  -e / -t                 o mesmo que -vE / -vT
     \\  -r, --lines A:B     só as linhas de A até B (`A:`, `:B` ou `A`)
     \\  -l, --lang NOME     força a linguagem do realce
     \\  -P, --no-pager      nunca usa o less
@@ -29,12 +35,21 @@ const When = enum { auto, always, never };
 const Options = struct {
     number: bool = false,
     plain: bool = false,
-    show_all: bool = false,
+    number_nonblank: bool = false,
+    squeeze: bool = false,
+    nonprinting: bool = false,
+    ends: bool = false,
+    tabs: bool = false,
     pager: bool = true,
     color: When = .auto,
     lang: ?*const highlight.Lang = null,
     first: u64 = 1,
     last: u64 = std.math.maxInt(u64),
+
+    /// Alguma opção que troca bytes por símbolos.
+    fn visible(self: Options) bool {
+        return self.nonprinting or self.ends or self.tabs;
+    }
 
     fn range(self: Options) bool {
         return self.first != 1 or self.last != std.math.maxInt(u64);
@@ -67,7 +82,15 @@ fn parseArgs(args: []const []const u8, files: *std.ArrayList([]const u8), gpa: s
             if (!takes_value and value != null) return error.Usage;
             if (std.mem.eql(u8, name, "number")) o.number = true //
             else if (std.mem.eql(u8, name, "plain")) o.plain = true //
-            else if (std.mem.eql(u8, name, "show-all")) o.show_all = true //
+            else if (std.mem.eql(u8, name, "show-all")) {
+                o.nonprinting = true;
+                o.ends = true;
+                o.tabs = true;
+            } else if (std.mem.eql(u8, name, "number-nonblank")) o.number_nonblank = true //
+            else if (std.mem.eql(u8, name, "squeeze-blank")) o.squeeze = true //
+            else if (std.mem.eql(u8, name, "show-nonprinting")) o.nonprinting = true //
+            else if (std.mem.eql(u8, name, "show-ends")) o.ends = true //
+            else if (std.mem.eql(u8, name, "show-tabs")) o.tabs = true //
             else if (std.mem.eql(u8, name, "no-pager")) o.pager = false //
             else if (std.mem.eql(u8, name, "help")) return error.Help //
             else if (std.mem.eql(u8, name, "version")) return error.Version //
@@ -81,7 +104,24 @@ fn parseArgs(args: []const []const u8, files: *std.ArrayList([]const u8), gpa: s
             while (j < arg.len) : (j += 1) switch (arg[j]) {
                 'n' => o.number = true,
                 'p' => o.plain = true,
-                'A' => o.show_all = true,
+                'b' => o.number_nonblank = true,
+                's' => o.squeeze = true,
+                'v' => o.nonprinting = true,
+                'E' => o.ends = true,
+                'T' => o.tabs = true,
+                'A' => {
+                    o.nonprinting = true;
+                    o.ends = true;
+                    o.tabs = true;
+                },
+                'e' => {
+                    o.nonprinting = true;
+                    o.ends = true;
+                },
+                't' => {
+                    o.nonprinting = true;
+                    o.tabs = true;
+                },
                 'P' => o.pager = false,
                 'u' => {}, // o `cat` aceita e ignora
                 'h' => return error.Help,
@@ -111,6 +151,16 @@ fn parseRange(o: *Options, text: []const u8) error{Usage}!void {
     o.last = if (b.len == 0) std.math.maxInt(u64) else std.fmt.parseInt(u64, b, 10) catch return error.Usage;
     if (o.first == 0 or o.last < o.first) return error.Usage;
 }
+
+/// O que atravessa de um arquivo para o outro.
+const State = struct {
+    line_number: u64 = 0,
+    at_line_start: bool = true,
+    previous_blank: bool = false,
+    /// `\r` retido no fim de um arquivo: o `\n` pode estar no próximo.
+    pending_cr: bool = false,
+    shown: usize = 0,
+};
 
 const Mode = struct {
     /// Cabeçalho e números de linha.
@@ -147,8 +197,8 @@ pub fn main(init: std.process.Init) !u8 {
     const tty = try out_file.isTty(io);
     const no_color = if (init.environ_map.get("NO_COLOR")) |v| v.len > 0 else false;
     const mode: Mode = .{
-        .decorate = !o.plain and !o.show_all and (tty or o.color == .always),
-        .color = !o.plain and !o.show_all and switch (o.color) {
+        .decorate = !o.plain and !o.visible() and (tty or o.color == .always),
+        .color = !o.plain and !o.visible() and switch (o.color) {
             .always => true,
             .never => false,
             .auto => tty and !no_color,
@@ -179,11 +229,9 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &writer.interface;
 
     var status: u8 = 0;
-    var line_number: u64 = 0;
-    var at_line_start = true;
-    var shown: usize = 0;
+    var state: State = .{};
     for (files.items) |name| {
-        show(init, out, name, o, mode, &line_number, &at_line_start, &shown) catch |err| {
+        show(init, out, name, o, mode, &state) catch |err| {
             // A saída fechou: sair do less antes do fim não é erro.
             if (err == error.WriteFailed) {
                 if (pager == null) {
@@ -198,6 +246,8 @@ pub fn main(init: std.process.Init) !u8 {
             status = 1;
         };
     }
+    // Não veio `\n` depois: o `\r` sai como é.
+    if (state.pending_cr) out.writeByte('\r') catch {};
     out.flush() catch {
         if (pager == null) status = 1;
     };
@@ -243,9 +293,7 @@ fn show(
     name: []const u8,
     o: Options,
     mode: Mode,
-    line_number: *u64,
-    at_line_start: *bool,
-    shown: *usize,
+    state: *State,
 ) !void {
     const io = init.io;
     const stdin = std.mem.eql(u8, name, "-");
@@ -256,7 +304,7 @@ fn show(
     var buffer: [64 * 1024]u8 = undefined;
     var reader = file.readerStreaming(io, &buffer);
     const in = &reader.interface;
-    return copy(init.gpa, in, out, if (stdin) null else name, o, mode, line_number, at_line_start, shown) catch |err| switch (err) {
+    return copy(init.gpa, in, out, if (stdin) null else name, o, mode, state) catch |err| switch (err) {
         error.ReadFailed => reader.err.?,
         else => err,
     };
@@ -269,12 +317,10 @@ fn copy(
     path: ?[]const u8,
     o: Options,
     mode: Mode,
-    line_number: *u64,
-    at_line_start: *bool,
-    shown: *usize,
+    state: *State,
 ) !void {
     // Sem nada a acrescentar, os bytes passam intactos.
-    if (!mode.decorate and !mode.color and !o.number and !o.show_all and !o.range()) {
+    if (!mode.decorate and !mode.color and !o.number and !o.number_nonblank and !o.squeeze and !o.visible() and !o.range()) {
         while (true) {
             _ = in.stream(out, .unlimited) catch |err| switch (err) {
                 error.EndOfStream => return,
@@ -294,9 +340,10 @@ fn copy(
 
     if (mode.decorate) {
         // Cada arquivo começa a numeração de novo, como no `bat`.
-        line_number.* = 0;
-        if (shown.* > 0) try out.writeByte('\n');
-        shown.* += 1;
+        state.line_number = 0;
+        state.previous_blank = false;
+        if (state.shown > 0) try out.writeByte('\n');
+        state.shown += 1;
         const dim = if (mode.color) "\x1b[90m" else "";
         const bold = if (mode.color) "\x1b[1m" else "";
         const reset = if (mode.color) "\x1b[0m" else "";
@@ -331,22 +378,36 @@ fn copy(
         if (newline) in.toss(1) else if (len == 0) break;
         in_file += 1;
         // Em `cat a b`, um `a` sem `\n` no fim emenda com `b`.
-        const starts = at_line_start.* or mode.decorate;
-        if (starts) line_number.* += 1;
-        at_line_start.* = newline;
+        const starts = state.at_line_start or mode.decorate;
+        const text = line.written();
+        const blank = starts and newline and text.len == 0;
+        state.at_line_start = newline;
+        if (o.squeeze and blank and state.previous_blank) continue;
+        state.previous_blank = blank;
+        // `-b` vence o `-n`.
+        const counts = starts and !(o.number_nonblank and blank);
+        if (counts) state.line_number += 1;
         if (in_file < o.first) continue;
 
-        const text = line.written();
         if (mode.decorate) {
             const dim = if (mode.color) "\x1b[90m" else "";
             const reset = if (mode.color) "\x1b[0m" else "";
-            try out.print("{s}{d: >4} │{s} ", .{ dim, if (o.range()) in_file else line_number.*, reset });
-        } else if (o.number and starts) {
-            try out.print("{d: >6}\t", .{line_number.*});
+            if (counts) {
+                const number = if (o.range()) in_file else state.line_number;
+                try out.print("{s}{d: >4} │{s} ", .{ dim, number, reset });
+            } else try out.print("{s}     │{s} ", .{ dim, reset });
+        } else if ((o.number or o.number_nonblank) and counts) {
+            try out.print("{d: >6}\t", .{state.line_number});
         }
-        if (o.show_all) {
-            try showAll(out, text);
-            if (newline) try out.writeByte('$');
+        if (o.visible()) {
+            // Como o GNU cat: com `-E`, o `\r` de um `\r\n` aparece mesmo sem `-v`.
+            const pairs = o.ends and !o.nonprinting;
+            if (state.pending_cr) try out.writeAll(if (newline and text.len == 0) "^M" else "\r");
+            const cr = pairs and std.mem.endsWith(u8, text, "\r");
+            try showBytes(out, if (cr) text[0 .. text.len - 1] else text, o);
+            if (cr and newline) try out.writeAll("^M");
+            state.pending_cr = cr and !newline;
+            if (o.ends and newline) try out.writeByte('$');
         } else if (mode.decorate or mode.color) {
             const cr = mode.decorate and std.mem.endsWith(u8, text, "\r");
             try highlighter.line(out, if (cr) text[0 .. text.len - 1] else text);
@@ -360,9 +421,17 @@ fn copy(
     }
 }
 
-/// A notação do `cat -A`.
-fn showAll(out: *Io.Writer, text: []const u8) Io.Writer.Error!void {
+/// A notação de `-v` e `-T` do `cat`.
+fn showBytes(out: *Io.Writer, text: []const u8, o: Options) Io.Writer.Error!void {
     for (text) |byte| {
+        if (byte == '\t') {
+            try out.writeAll(if (o.tabs) "^I" else "\t");
+            continue;
+        }
+        if (!o.nonprinting) {
+            try out.writeByte(byte);
+            continue;
+        }
         var b = byte;
         if (b >= 128) {
             try out.writeAll("M-");
